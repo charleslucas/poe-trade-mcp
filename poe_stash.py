@@ -17,7 +17,7 @@ if _HERE not in sys.path:
 
 from poe_lib import PoeApi, load_config
 from stash_cache import StashCache
-from rare_scorer import score_item, score_item_text, classify_item
+from rare_scorer import score_item, score_item_text, classify_item, mod_texts
 
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
@@ -242,7 +242,7 @@ def _item_summary(item):
     frame = item.get("frameType", 0)
     rarity = {0: "Normal", 1: "Magic", 2: "Rare", 3: "Unique"}.get(frame, "?")
     ilvl = item.get("ilvl", 0)
-    mods = item.get("explicitMods", [])
+    mods = mod_texts(item, "explicitMods")
     summary = {
         "name": display,
         "baseType": item.get("baseType", base),
@@ -250,9 +250,9 @@ def _item_summary(item):
         "ilvl": ilvl,
         "category": classify_item(base),
         "mods": mods,
-        "implicitMods": item.get("implicitMods", []),
-        "craftedMods": item.get("craftedMods", []),
-        "enchantMods": item.get("enchantMods", []),
+        "implicitMods": mod_texts(item, "implicitMods"),
+        "craftedMods": mod_texts(item, "craftedMods"),
+        "enchantMods": mod_texts(item, "enchantMods"),
         "sockets": item.get("sockets", []),
     }
     # Parse requirements (Level, Str, Dex, Int)
@@ -412,9 +412,9 @@ async def call_tool(name: str, arguments: dict):
                 searchable = " ".join([
                     item.get("name", ""),
                     item.get("typeLine", ""),
-                    " ".join(item.get("explicitMods", [])),
-                    " ".join(item.get("implicitMods", [])),
-                    " ".join(item.get("craftedMods", [])),
+                    " ".join(mod_texts(item, "explicitMods")),
+                    " ".join(mod_texts(item, "implicitMods")),
+                    " ".join(mod_texts(item, "craftedMods")),
                 ]).lower()
                 if query in searchable:
                     summary = _item_summary(item)
