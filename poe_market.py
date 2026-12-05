@@ -22,7 +22,7 @@ app = Server("poe-market")
 TOOLS = [
     Tool(
         name="get_price",
-        description="Get the latest price for a specific item. Returns chaos value and category.",
+        description="Get the latest price recorded in the local price-history database (filled by trend_watcher; empty unless it has been running). For a current price, prefer ninja_lookup. Returns chaos value and category.",
         inputSchema={
             "type": "object",
             "properties": {

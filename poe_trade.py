@@ -236,7 +236,9 @@ TOOLS = [
         description=(
             "⚠️ GGG TOS (confirm once per session): hits pathofexile.com/api/trade. "
             "Warn user and get explicit confirmation the first time this is called in a session. "
-            "Search the PoE trade site for items matching filters. "
+            "Prefer pob's generate_trade_url, which builds the same kind of link offline with no API call; "
+        "use this only when the listing count matters. "
+        "Search the PoE trade site for items matching filters. "
             "Returns a clickable trade URL and total listing count — does NOT fetch listing "
             "details (ExileExchange pattern). User opens the URL to browse results."
         ),
@@ -353,7 +355,8 @@ TOOLS = [
         description=(
             "⚠️ GGG TOS (confirm once per session): hits pathofexile.com/api/trade. "
             "Warn user and get explicit confirmation the first time this is called in a session. "
-            "Search trade for an item by its mod texts — no stat IDs needed. "
+            "Prefer pob's generate_trade_url with item_text or item_slot: same mod-text derivation, offline, no API call. "
+        "Search trade for an item by its mod texts — no stat IDs needed. "
             "Pass mod lines as human-readable text (e.g. '+92 to maximum Life', "
             "'17% increased Attack Speed'). Handles local weapon mods automatically. "
             "For uniques pass unique_name instead of mods. "
