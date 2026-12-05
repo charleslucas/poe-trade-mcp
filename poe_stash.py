@@ -146,7 +146,11 @@ TOOLS = [
     ),
     Tool(
         name="score_rare",
-        description="Score a rare item from PoE clipboard text (Ctrl+C format). Returns price estimate and mod breakdown.",
+        description=(
+            "Score a rare item from PoE clipboard text (Ctrl+C format). Returns a triage score, "
+            "should_trade_check (score high enough to look up on trade), the level needed to equip it, "
+            "and the mod breakdown. It does not estimate a chaos price; use trade search for that."
+        ),
         inputSchema={
             "type": "object",
             "properties": {
@@ -154,13 +158,22 @@ TOOLS = [
                     "type": "string",
                     "description": "Raw item text as copied from PoE (Ctrl+C).",
                 },
+                "include_minion_mods": {
+                    "type": "boolean",
+                    "description": "Score minion mods (minion damage/life/speed, +minion gem levels). Default true; false scores them 0, e.g. for a pure attack build.",
+                },
             },
             "required": ["item_text"],
         },
     ),
     Tool(
         name="price_tab",
-        description="Score and price all rare items in a stash tab. Returns sorted list with price estimates.",
+        description=(
+            "Score every rare item in a stash tab, highest score first. Each rare comes back with its "
+            "score, should_trade_check (worth looking up on trade), the level needed to equip it, and "
+            "the mod breakdown. The score is triage, not a chaos price: high scorers can still sell for "
+            "little, and a low scorer can suit a particular build. Use trade search for prices."
+        ),
         inputSchema={
             "type": "object",
             "properties": {
@@ -172,9 +185,13 @@ TOOLS = [
                     "type": "integer",
                     "description": "Tab index (0-based).",
                 },
-                "min_price": {
-                    "type": "integer",
-                    "description": "Only show items worth at least this many chaos (default 1).",
+                "min_score": {
+                    "type": "number",
+                    "description": "Only list rares scoring at least this much (default 0: every rare).",
+                },
+                "include_minion_mods": {
+                    "type": "boolean",
+                    "description": "Score minion mods (minion damage/life/speed, +minion gem levels). Default true; false scores them 0, e.g. for a pure attack build.",
                 },
                 "force": {
                     "type": "boolean",
@@ -326,15 +343,17 @@ async def call_tool(name: str, arguments: dict):
             return [TextContent(type="text", text=json.dumps(tab_list, indent=2))]
 
         elif name == "score_rare":
-            result = score_item_text(arguments["item_text"])
+            result = score_item_text(arguments["item_text"], arguments.get("include_minion_mods", True))
             if result is None:
                 return [TextContent(type="text", text="Not a rare item or couldn't parse.")]
             out = {
                 "name": result.name,
                 "category": result.category,
                 "ilvl": result.ilvl,
+                "required_level": result.required_level,
                 "price_estimate": result.price_estimate,
                 "total_score": result.total_score,
+                "should_trade_check": result.should_trade_check,
                 "affix_count": result.affix_count,
                 "good_mods": result.good_mod_count,
                 "junk_mods": result.junk_count,
@@ -343,7 +362,8 @@ async def call_tool(name: str, arguments: dict):
             return [TextContent(type="text", text=json.dumps(out, indent=2))]
 
         elif name == "price_tab":
-            min_price = arguments.get("min_price", 1)
+            min_score = arguments.get("min_score", 0)
+            include_minion_mods = arguments.get("include_minion_mods", True)
             tab_name = arguments.get("tab_name")
             tab_index = arguments.get("tab_index")
 
@@ -375,24 +395,25 @@ async def call_tool(name: str, arguments: dict):
             rares = [i for i in items if i.get("frameType") == 2]
             scored = []
             for item in rares:
-                result = score_item(item)
-                if result.price_estimate >= min_price:
+                result = score_item(item, include_minion_mods)
+                if result.total_score >= min_score:
                     scored.append({
                         "name": result.name,
                         "category": result.category,
-                        "price": result.price_estimate,
+                        "ilvl": result.ilvl,
+                        "required_level": result.required_level,
                         "score": result.total_score,
+                        "should_trade_check": result.should_trade_check,
                         "good_mods": result.good_mod_count,
                         "junk_mods": result.junk_count,
                         "breakdown": result.breakdown,
                     })
 
             scored.sort(key=lambda x: x["score"], reverse=True)
-            total = sum(s["price"] for s in scored)
             out = {
                 "total_rares": len(rares),
-                "priced_items": len(scored),
-                "total_value": total,
+                "listed": len(scored),
+                "trade_check_count": sum(1 for s in scored if s["should_trade_check"]),
                 "items": scored,
             }
             return [TextContent(type="text", text=json.dumps(out, indent=2))]

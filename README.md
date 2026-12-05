@@ -300,9 +300,9 @@ python poe_all.py sse      # HTTPS SSE on port 8490
 | `item_dict` | object | -- | PoE API item dict (frameType, typeLine, explicitMods, etc.) |
 | `item_text` | string | -- | Raw clipboard text from PoE (Ctrl+C format) |
 
-Provide one of `item_dict` or `item_text`.
+Provide one of `item_dict` or `item_text`. Optional `include_minion_mods` (default true) as for `score_rare`.
 
-**Returns (algo method):** JSON with `name`, `ilvl`, `rarity`, `method` ("algo"), `category`, `price_estimate`, `total_score`, `good_mods`, `junk_mods`, `breakdown`. If fractured: also `fractured` and `should_trade_check`.
+**Returns (algo method):** JSON with `name`, `ilvl`, `rarity`, `method` ("algo"), `category`, `price_estimate` (always 0: the scorer does not estimate prices), `total_score`, `should_trade_check`, `required_level`, `good_mods`, `junk_mods`, `breakdown`. If fractured: also `fractured`.
 
 **Returns (ninja_db method):** JSON with `name`, `ilvl`, `rarity`, `method` ("ninja_db"), `category`, `price_estimate`.
 
@@ -315,8 +315,9 @@ Provide one of `item_dict` or `item_text`.
 | `items` | array[object] | *required* | Array of PoE API item dicts |
 | `min_price` | number | 0 | Only include items at or above this price |
 | `include_unpriced` | boolean | false | Include items that couldn't be priced |
+| `include_minion_mods` | boolean | true | Score minion mods (minion damage/life/speed, +minion gem levels); false scores them 0 |
 
-**Returns:** JSON with `total_items`, `priced_count`, `total_value_chaos`, `items` (sorted by price descending), and optionally `should_trade_check` (names of fractured items worth verifying on trade).
+**Returns:** JSON with `total_items`, `priced_count`, `total_value_chaos`, `items` (sorted by price descending), and optionally `should_trade_check` (names of every magic/rare item worth verifying on trade, including ones `min_price` filtered out).
 
 #### ninja_lookup
 
@@ -341,7 +342,7 @@ Provide one of `item_dict` or `item_text`.
 | **`get_tab`** | Get all items from a stash tab by name or index. |
 | **`list_tabs`** | List all stash tab names and indices. |
 | **`score_rare`** | Score a rare item from PoE clipboard text. |
-| **`price_tab`** | Score and price all rare items in a stash tab. |
+| **`price_tab`** | Score all rare items in a stash tab and flag the ones worth a trade check. |
 | **`find_items`** | Search stash tabs for items by name, base type, or mod text. |
 | **`cache_status`** | Show cache freshness for stash tabs. |
 
@@ -370,8 +371,9 @@ Provide one of `tab_name` or `tab_index`.
 | Argument | Type | Default | Description |
 |----------|------|---------|-------------|
 | `item_text` | string | *required* | Raw item text from PoE (Ctrl+C) |
+| `include_minion_mods` | boolean | true | Score minion mods (minion damage/life/speed, +minion gem levels); false scores them 0 |
 
-**Returns:** JSON with `name`, `category`, `ilvl`, `price_estimate`, `total_score`, `affix_count`, `good_mods`, `junk_mods`, `breakdown`.
+**Returns:** JSON with `name`, `category`, `ilvl`, `required_level`, `price_estimate` (always 0), `total_score`, `should_trade_check`, `affix_count`, `good_mods`, `junk_mods`, `breakdown`.
 
 #### price_tab
 
@@ -379,10 +381,11 @@ Provide one of `tab_name` or `tab_index`.
 |----------|------|---------|-------------|
 | `tab_name` | string | -- | Tab name (case-insensitive) |
 | `tab_index` | integer | -- | Tab index (0-based) |
-| `min_price` | integer | 1 | Minimum chaos value to include |
+| `min_score` | number | 0 | Only list rares scoring at least this much (0 = every rare) |
+| `include_minion_mods` | boolean | true | Score minion mods (minion damage/life/speed, +minion gem levels); false scores them 0 |
 | `force` | boolean | false | Force refresh stash data |
 
-**Returns:** JSON with `total_rares`, `priced_items`, `total_value`, `items` (sorted by score descending, each with name, category, price, score, good_mods, junk_mods, breakdown).
+**Returns:** JSON with `total_rares`, `listed`, `trade_check_count`, `items` (sorted by score descending, each with name, category, ilvl, required_level, score, should_trade_check, good_mods, junk_mods, breakdown). The score is triage, not a price.
 
 **Notable:** Reads directly from disk cache rather than hitting the API. Requires a prior `get_tab` or `list_tabs` call to populate the cache.
 
