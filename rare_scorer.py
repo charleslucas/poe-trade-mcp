@@ -18,6 +18,22 @@ from dataclasses import dataclass, field
 TRADE_CHECK_THRESHOLD = 15.0  # score above which we flag for trade lookup
 
 
+def mod_texts(item: dict, key: str) -> list[str]:
+    """Return an item's mods under `key` as plain strings.
+
+    The stash endpoint has returned mods both as plain strings and as
+    {"description": "..."} objects; accept either so callers can treat them
+    as text.
+    """
+    out = []
+    for m in item.get(key) or []:
+        if isinstance(m, dict):
+            m = m.get("description", "")
+        if m:
+            out.append(str(m))
+    return out
+
+
 # ── Item classification ───────────────────────────────────────────────────────
 
 _SLOT_KEYWORDS: list[tuple[str, list[str]]] = [
@@ -208,11 +224,13 @@ def score_item(item: dict) -> ScoreResult | None:
     is_fractured = bool(item.get("fractured", False))
 
     all_mods: list[str] = []
-    all_mods.extend(item.get("explicitMods", []))
-    all_mods.extend(item.get("implicitMods", []))
-    all_mods.extend(item.get("craftedMods", []))
-    all_mods.extend(item.get("fracturedMods", []))
-    affix_count = len(item.get("explicitMods", [])) + len(item.get("craftedMods", []))
+    explicit = mod_texts(item, "explicitMods")
+    crafted = mod_texts(item, "craftedMods")
+    all_mods.extend(explicit)
+    all_mods.extend(mod_texts(item, "implicitMods"))
+    all_mods.extend(crafted)
+    all_mods.extend(mod_texts(item, "fracturedMods"))
+    affix_count = len(explicit) + len(crafted)
 
     total, breakdown, good, junk = _score_mod_list(all_mods)
 
