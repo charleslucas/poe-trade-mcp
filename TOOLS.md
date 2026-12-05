@@ -30,8 +30,8 @@ Local price history database built from scraping poe.ninja snapshots.
 | `list_tabs` | ⛔ Blocked — List all stash tab names and indices |
 | `get_tab` | ⛔ Blocked — Get all items from a stash tab by name or index (5-min cache) |
 | `find_items` | ⛔ Blocked — Search stash tabs for items matching a query (name, base, or mod text) |
-| `score_rare` | ✅ Score a rare item from PoE clipboard text; returns price estimate + mod breakdown |
-| `price_tab` | ✅ Score and price all rare items in a stash tab, sorted by value (cache-only; populate with `get_tab` first) |
+| `score_rare` | ✅ Score a rare item from PoE clipboard text; returns score, check-on-trade flag, required level + mod breakdown |
+| `price_tab` | ✅ Score all rare items in a stash tab, highest first, flagging ones worth a trade check (cache-only; populate with `get_tab` first) |
 | `cache_status` | Show cache freshness for stash tabs |
 
 ---
