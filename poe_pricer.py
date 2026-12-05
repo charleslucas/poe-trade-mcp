@@ -132,6 +132,7 @@ def _ninja_lookup_live(query: str, league: str) -> list[dict]:
                     "variant": line.get("variant"),
                     "gem_level": line.get("gemLevel"),
                     "gem_quality": line.get("gemQuality"),
+                    "corrupted": bool(line.get("corrupted")),
                     "links": line.get("links"),
                     "source": "stash",
                 })
@@ -141,12 +142,126 @@ def _ninja_lookup_live(query: str, league: str) -> list[dict]:
     return results
 
 
-def _best_ninja_price(name: str, league: str) -> dict | None:
-    """Return the single best (highest-value) poe.ninja result for an exact name."""
-    matches = [m for m in _ninja_lookup_live(name, league) if m["name"].lower() == name.lower()]
+def _ninja_exact_matches(name: str, league: str) -> list[dict]:
+    """Every poe.ninja line whose name equals `name`, across all its variants.
+
+    _ninja_lookup_live stops at the first exact hit, which for gems and linked
+    uniques is just one variant (often the most expensive: 21/20c, 6-link).
+    Here we keep going: the first exact hit tells us which category holds the
+    item, then that category's lines supply all the variants.
+    """
+    first = [m for m in _ninja_lookup_live(name, league) if m["name"].lower() == name.lower()]
+    if not first:
+        return []
+    m0 = first[0]
+    if m0["source"] != "stash":
+        return first  # exchange items (currency, cards, ...) have no variants
+    lines, _ = _fetch(NINJA_STASH_URL, league, m0["category"])
+    q = name.lower()
+    return [{
+        "name": line.get("name", ""),
+        "chaos_value": round(line.get("chaosValue", 0), 2),
+        "divine_value": round(line.get("divineValue", 0), 2) if line.get("divineValue") else None,
+        "listing_count": line.get("listingCount", 0),
+        "category": m0["category"],
+        "variant": line.get("variant"),
+        "gem_level": line.get("gemLevel"),
+        "gem_quality": line.get("gemQuality"),
+        "corrupted": bool(line.get("corrupted")),
+        "links": line.get("links"),
+        "source": "stash",
+    } for line in lines if line.get("name", "").lower() == q]
+
+
+def _item_traits(item: dict | None) -> dict:
+    """Gem level, quality, corruption and largest link group of a PoE API item.
+
+    Missing values come back as None, meaning "unknown — don't filter on it".
+    """
+    if not item:
+        return {"level": None, "quality": None, "corrupted": None, "links": None}
+    level = quality = None
+    for prop in item.get("properties", []) or []:
+        vals = prop.get("values") or []
+        if not vals:
+            continue
+        raw = str(vals[0][0])
+        digits = "".join(ch for ch in raw.split("(")[0] if ch.isdigit())
+        if prop.get("name") == "Level" and digits:
+            level = int(digits)
+        elif prop.get("name") == "Quality" and digits:
+            quality = int(digits)
+    links = None
+    if item.get("sockets"):
+        groups: dict[int, int] = {}
+        for s in item["sockets"]:
+            groups[s.get("group", 0)] = groups.get(s.get("group", 0), 0) + 1
+        links = max(groups.values())
+    return {"level": level, "quality": quality,
+            "corrupted": bool(item.get("corrupted")), "links": links}
+
+
+def _text_traits(item_text: str) -> dict:
+    """Same as _item_traits, read from copied (Ctrl+C) item text."""
+    level = quality = links = None
+    corrupted = False
+    for raw in item_text.splitlines():
+        line = raw.strip()
+        if line.startswith("Level:"):
+            digits = "".join(ch for ch in line.split(":", 1)[1].split("(")[0] if ch.isdigit())
+            level = int(digits) if digits else None
+        elif line.startswith("Quality:"):
+            digits = "".join(ch for ch in line.split(":", 1)[1].split("(")[0] if ch.isdigit())
+            quality = int(digits) if digits else None
+        elif line.startswith("Sockets:"):
+            links = max(len(g.split("-")) for g in line.split(":", 1)[1].split())
+        elif line == "Corrupted":
+            corrupted = True
+    return {"level": level, "quality": quality, "corrupted": corrupted, "links": links}
+
+
+def _pick_variant(matches: list[dict], traits: dict) -> dict:
+    """Choose the poe.ninja variant that matches the item in hand.
+
+    Gems: same corruption state, then the highest level and quality that do
+    not exceed the item's (a 20/13 gem is priced as 20/0, not 20/20).
+    Uniques: poe.ninja lists 6-link, 5-link and unlinked (links None) rows.
+    Anything left ambiguous takes the cheapest row, so an unknown item is
+    under-priced rather than over-priced.
+    """
+    cands = matches
+    if any(m.get("gem_level") is not None for m in cands):
+        if traits["corrupted"] is not None:
+            same = [m for m in cands if m["corrupted"] == traits["corrupted"]]
+            cands = same or cands
+        if traits["level"] is not None:
+            ok = [m for m in cands if (m.get("gem_level") or 0) <= traits["level"]]
+            if ok:
+                best = max(m.get("gem_level") or 0 for m in ok)
+                cands = [m for m in ok if (m.get("gem_level") or 0) == best]
+        q = traits["quality"] or 0
+        ok = [m for m in cands if (m.get("gem_quality") or 0) <= q]
+        if ok:
+            best = max(m.get("gem_quality") or 0 for m in ok)
+            cands = [m for m in ok if (m.get("gem_quality") or 0) == best]
+    elif any(m.get("links") for m in cands):
+        n = traits["links"] or 0
+        want = 6 if n >= 6 else 5 if n == 5 else None
+        same = [m for m in cands if m.get("links") == want]
+        cands = same or cands
+    return min(cands, key=lambda m: m["chaos_value"])
+
+
+def _best_ninja_price(name: str, league: str, traits: dict | None = None) -> dict | None:
+    """poe.ninja price for an exact name, matched to the item's variant.
+
+    `traits` comes from _item_traits / _text_traits. Without it the cheapest
+    variant is used (a plain, unlinked, level-1 copy) rather than the dearest.
+    """
+    matches = _ninja_exact_matches(name, league)
     if not matches:
         return None
-    return max(matches, key=lambda m: m["chaos_value"])
+    return _pick_variant(matches, traits or _item_traits(None))
 
 
 # ── rare_scorer ─────────────────────────────────────────────────────────────────
@@ -217,7 +332,7 @@ def _price_single_api_item(item: dict, league: str = DEFAULT_LEAGUE) -> dict:
 
     # Named items — look up on poe.ninja live
     lookup_name = name if name else type_line
-    ninja = _best_ninja_price(lookup_name, league)
+    ninja = _best_ninja_price(lookup_name, league, _item_traits(item))
     if ninja:
         out = {
             "name": display,
@@ -227,6 +342,10 @@ def _price_single_api_item(item: dict, league: str = DEFAULT_LEAGUE) -> dict:
             "category": ninja["category"],
             "price_estimate": ninja["chaos_value"],
         }
+        if ninja.get("variant"):
+            out["variant"] = ninja["variant"]
+        if ninja.get("links"):
+            out["links"] = ninja["links"]
         if ninja.get("divine_value"):
             out["price_divine"] = ninja["divine_value"]
         return out
@@ -366,12 +485,14 @@ async def call_tool(name: str, arguments: dict):
                         break
 
                 if lookup_name:
-                    ninja = _best_ninja_price(lookup_name, league)
+                    ninja = _best_ninja_price(lookup_name, league, _text_traits(item_text))
                     if ninja:
                         return [TextContent(type="text", text=json.dumps({
                             "name": lookup_name, "method": "ninja_live",
                             "league": league,
                             "category": ninja["category"],
+                            "variant": ninja.get("variant"),
+                            "links": ninja.get("links"),
                             "price_estimate": ninja["chaos_value"],
                             "price_divine": ninja.get("divine_value"),
                         }, indent=2))]
