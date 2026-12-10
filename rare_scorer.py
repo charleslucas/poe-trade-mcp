@@ -7,6 +7,10 @@ The score is a relative triage signal: higher = more worth checking on trade.
 `should_trade_check` is set True when total_score >= TRADE_CHECK_THRESHOLD,
 indicating the item is likely worth a trade search.
 
+Minion mods ("Minions deal ...", "+1 to Level of all Minion Skill Gems") are
+scored with their own rules and never as the player's own stat. Pass
+include_minion_mods=False to score them 0, e.g. for a pure attack build.
+
 Usage:
   result = score_item(item_dict)     # from PoE API stash/character data
   result = score_item_text(text)     # from in-game Ctrl+C clipboard text
@@ -157,6 +161,39 @@ _MOD_RULES: list[tuple[re.Pattern, object, str]] = [
 # Mods below this per-mod score contribution are flagged as junk
 _JUNK_THRESHOLD = 1.0
 
+# Minion mods. A mod that talks about minions is scored ONLY by these rules:
+# the player rules above would otherwise read "Minions have 10% increased
+# Movement Speed" as the player's own movement speed.
+_MINION_RULES: list[tuple[re.Pattern, object, str]] = [
+    (re.compile(r'\+(\d+) to Level of all Minion Skill Gems'),
+     lambda m: _v(m) * 12.0,                        "Minion Gem Levels"),
+    (re.compile(r'\+(\d+) to Level of all Raise Spectre Gems'),
+     lambda m: _v(m) * 10.0,                        "Spectre Gem Levels"),
+    (re.compile(r'\+(\d+) to Level of Socketed Minion Gems'),
+     lambda m: _v(m) * 4.0,                         "Socketed Minion Levels"),
+    (re.compile(r'\+(\d+) to maximum number of (?:Spectres|Raised Zombies|Skeletons)'),
+     lambda m: _v(m) * 8.0,                         "Minion Count"),
+    (re.compile(r'Minions deal (\d+)% increased Damage'),
+     lambda m: _v(m) * 0.35,                        "Minion Damage"),
+    (re.compile(r'Minions have (\d+)% increased (?:Attack|Cast) Speed'),
+     lambda m: _v(m) * 0.5,                         "Minion Speed"),
+    (re.compile(r'Minions have (\d+)% increased maximum Life'),
+     lambda m: _v(m) * 0.3,                         "Minion Life"),
+    (re.compile(r'Minions have (\d+)% increased Movement Speed'),
+     lambda m: _v(m) * 0.3,                         "Minion Move Speed"),
+    (re.compile(r'Minions have \+(\d+)% to all Elemental Resistances'),
+     lambda m: _v(m) * 0.5,                         "Minion Res"),
+    (re.compile(r'Minions have \+(\d+)% to Chaos Resistance'),
+     lambda m: _v(m) * 0.3,                         "Minion Chaos Res"),
+]
+
+_MINION_TEXT = re.compile(r'\bMinions?\b|Raise Spectre|\bSpectres\b|Raised Zombies|\bSkeletons\b')
+
+
+def is_minion_mod(mod_text: str) -> bool:
+    """True when a mod affects minions rather than the player."""
+    return bool(_MINION_TEXT.search(mod_text))
+
 
 # ── Result dataclass ──────────────────────────────────────────────────────────
 
@@ -173,11 +210,12 @@ class ScoreResult:
     breakdown: list[dict]
     is_fractured: bool = False
     should_trade_check: bool = False
+    required_level: int = 0     # level needed to equip (0 = none / unknown)
 
 
 # ── Core scoring logic ────────────────────────────────────────────────────────
 
-def _score_mod_list(mods: list[str]) -> tuple[float, list[dict], int, int]:
+def _score_mod_list(mods: list[str], include_minion_mods: bool = True) -> tuple[float, list[dict], int, int]:
     """Score a list of mod text strings. Returns (total, breakdown, good, junk)."""
     total = 0.0
     breakdown = []
@@ -188,7 +226,14 @@ def _score_mod_list(mods: list[str]) -> tuple[float, list[dict], int, int]:
         mod_score = 0.0
         matched_label = None
 
-        for pattern, score_fn, label in _MOD_RULES:
+        minion = is_minion_mod(mod_text)
+        if minion and not include_minion_mods:
+            rules = []
+            matched_label = "Minion (not scored)"
+        else:
+            rules = _MINION_RULES if minion else _MOD_RULES
+
+        for pattern, score_fn, label in rules:
             m = pattern.search(mod_text)
             if m:
                 contrib = score_fn(m)
@@ -210,7 +255,18 @@ def _score_mod_list(mods: list[str]) -> tuple[float, list[dict], int, int]:
     return total, breakdown, good, junk
 
 
-def score_item(item: dict) -> ScoreResult | None:
+def _required_level(item: dict) -> int:
+    """Level requirement from a PoE API item's `requirements` (0 if none)."""
+    for req in item.get("requirements") or []:
+        if str(req.get("name", "")).rstrip(":") == "Level":
+            try:
+                return int(str(req["values"][0][0]).split()[0])
+            except (KeyError, IndexError, TypeError, ValueError):
+                return 0
+    return 0
+
+
+def score_item(item: dict, include_minion_mods: bool = True) -> ScoreResult | None:
     """Score a PoE API item dict. Returns None if not a rare/magic item."""
     frame = item.get("frameType", 0)
     if frame not in (1, 2):  # 1=magic, 2=rare
@@ -232,7 +288,7 @@ def score_item(item: dict) -> ScoreResult | None:
     all_mods.extend(mod_texts(item, "fracturedMods"))
     affix_count = len(explicit) + len(crafted)
 
-    total, breakdown, good, junk = _score_mod_list(all_mods)
+    total, breakdown, good, junk = _score_mod_list(all_mods, include_minion_mods)
 
     return ScoreResult(
         name=name,
@@ -246,12 +302,13 @@ def score_item(item: dict) -> ScoreResult | None:
         breakdown=breakdown,
         is_fractured=is_fractured,
         should_trade_check=total >= TRADE_CHECK_THRESHOLD,
+        required_level=_required_level(item),
     )
 
 
 # ── Clipboard text parser ─────────────────────────────────────────────────────
 
-def score_item_text(text: str) -> ScoreResult | None:
+def score_item_text(text: str, include_minion_mods: bool = True) -> ScoreResult | None:
     """Score a rare/magic item from in-game Ctrl+C clipboard text.
 
     Returns None if the text doesn't describe a scoreable item.
@@ -264,6 +321,7 @@ def score_item_text(text: str) -> ScoreResult | None:
     rarity = None
     name_lines: list[str] = []
     item_level = 0
+    required_level = 0
     mods: list[str] = []
     type_line = ""
 
@@ -283,6 +341,11 @@ def score_item_text(text: str) -> ScoreResult | None:
             try:
                 item_level = int(line.split(":", 1)[1].strip())
             except ValueError:
+                pass
+        elif line.startswith("Level:") and not required_level:
+            try:
+                required_level = int(line.split(":", 1)[1].split()[0])
+            except (ValueError, IndexError):
                 pass
         i += 1
 
@@ -312,7 +375,7 @@ def score_item_text(text: str) -> ScoreResult | None:
             if any(c.isdigit() for c in line) or line.startswith("+") or line.startswith("adds"):
                 mods.append(line)
 
-    total, breakdown, good, junk = _score_mod_list(mods)
+    total, breakdown, good, junk = _score_mod_list(mods, include_minion_mods)
     category = classify_item(type_line)
 
     return ScoreResult(
@@ -327,4 +390,5 @@ def score_item_text(text: str) -> ScoreResult | None:
         breakdown=breakdown,
         is_fractured=False,
         should_trade_check=total >= TRADE_CHECK_THRESHOLD,
+        required_level=required_level,
     )

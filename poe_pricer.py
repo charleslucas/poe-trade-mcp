@@ -295,7 +295,7 @@ RARITY_MAP = {
 }
 
 
-def _price_single_api_item(item: dict, league: str = DEFAULT_LEAGUE) -> dict:
+def _price_single_api_item(item: dict, league: str = DEFAULT_LEAGUE, include_minion_mods: bool = True) -> dict:
     """Price one PoE API item dict. Returns a result dict."""
     frame      = item.get("frameType", 0)
     name       = item.get("name", "").strip()
@@ -306,7 +306,7 @@ def _price_single_api_item(item: dict, league: str = DEFAULT_LEAGUE) -> dict:
     if frame in ALGO_FRAMES:
         try:
             rs     = _scorer()
-            result = rs.score_item(item)
+            result = rs.score_item(item, include_minion_mods)
             if result is None:
                 return {"name": display, "ilvl": ilvl, "rarity": RARITY_MAP.get(frame, "?"),
                         "method": "algo", "price_estimate": 0, "note": "Could not score item"}
@@ -318,13 +318,14 @@ def _price_single_api_item(item: dict, league: str = DEFAULT_LEAGUE) -> dict:
                 "category": result.category,
                 "price_estimate": result.price_estimate,
                 "total_score": result.total_score,
+                "should_trade_check": result.should_trade_check,
+                "required_level": result.required_level,
                 "good_mods": result.good_mod_count,
                 "junk_mods": result.junk_count,
                 "breakdown": result.breakdown,
             }
             if result.is_fractured:
                 out["fractured"] = True
-                out["should_trade_check"] = result.should_trade_check
             return out
         except FileNotFoundError as e:
             return {"name": display, "ilvl": ilvl, "rarity": RARITY_MAP.get(frame, "?"),
@@ -389,6 +390,7 @@ TOOLS = [
                 "item_dict": {"type": "object",  "description": "PoE API item dict."},
                 "item_text": {"type": "string",  "description": "Raw item text copied from PoE (Ctrl+C format)."},
                 "league":    {"type": "string",  "description": "League name (default: POE_LEAGUE / " + DEFAULT_LEAGUE + ")."},
+                "include_minion_mods": {"type": "boolean", "description": "Score minion mods on magic/rare items (default true)."},
             },
         },
     ),
@@ -405,6 +407,7 @@ TOOLS = [
                 "items":           {"type": "array", "items": {"type": "object"}, "description": "Array of PoE API item dicts."},
                 "min_price":       {"type": "number", "description": "Only include items with price_estimate >= this value (default 0)."},
                 "include_unpriced":{"type": "boolean", "description": "Include items that couldn't be priced (default false)."},
+                "include_minion_mods": {"type": "boolean", "description": "Score minion mods on magic/rare items (default true)."},
                 "league":          {"type": "string", "description": "League name (default: Mirage)."},
             },
             "required": ["items"],
@@ -448,8 +451,9 @@ async def call_tool(name: str, arguments: dict):
             item_dict = arguments.get("item_dict")
             item_text = arguments.get("item_text")
 
+            include_minion_mods = arguments.get("include_minion_mods", True)
             if item_dict:
-                result = _price_single_api_item(item_dict, league)
+                result = _price_single_api_item(item_dict, league, include_minion_mods)
                 return [TextContent(type="text", text=json.dumps(result, indent=2))]
 
             elif item_text:
@@ -463,7 +467,7 @@ async def call_tool(name: str, arguments: dict):
                             # Try rare_scorer
                             try:
                                 rs = _scorer()
-                                algo_result = rs.score_item_text(item_text)
+                                algo_result = rs.score_item_text(item_text, include_minion_mods)
                                 if algo_result is not None:
                                     out = {
                                         "name": algo_result.name,
@@ -472,6 +476,8 @@ async def call_tool(name: str, arguments: dict):
                                         "category": algo_result.category,
                                         "price_estimate": algo_result.price_estimate,
                                         "total_score": algo_result.total_score,
+                                        "should_trade_check": algo_result.should_trade_check,
+                                        "required_level": algo_result.required_level,
                                         "good_mods": algo_result.good_mod_count,
                                         "junk_mods": algo_result.junk_count,
                                         "breakdown": algo_result.breakdown,
@@ -509,10 +515,14 @@ async def call_tool(name: str, arguments: dict):
             items            = arguments.get("items", [])
             min_price        = arguments.get("min_price", 0)
             include_unpriced = arguments.get("include_unpriced", False)
+            include_minion_mods = arguments.get("include_minion_mods", True)
 
             results = []
+            trade_check = []  # every flagged rare, even ones min_price filters out (their price is unknown)
             for item in items:
-                r     = _price_single_api_item(item, league)
+                r     = _price_single_api_item(item, league, include_minion_mods)
+                if r.get("should_trade_check"):
+                    trade_check.append(r["name"])
                 price = r.get("price_estimate")
                 if price is None:
                     if include_unpriced:
@@ -524,7 +534,6 @@ async def call_tool(name: str, arguments: dict):
 
             total_priced = sum(1 for r in results if r.get("price_estimate") is not None)
             total_value  = sum(r.get("price_estimate") or 0 for r in results)
-            trade_check  = [r["name"] for r in results if r.get("should_trade_check")]
 
             out = {
                 "total_items": len(items),
