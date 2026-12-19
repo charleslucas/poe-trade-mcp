@@ -2,7 +2,7 @@
 
 Tools:
   get_character     — fetch equipped items + passives from the PoE API
-  scan_stash_tabs   — price all _-prefix stash tabs (rares + uniques), return JSON
+  scan_stash_tabs   — scan _-prefix stash tabs: flag rares for trade, price uniques
   kf_check          — KF breakpoint analysis via headless PoB
 
 Version: 1.0
@@ -10,7 +10,6 @@ Version: 1.0
 import asyncio
 import json
 import os
-import sqlite3
 import sys
 from pathlib import Path
 
@@ -32,6 +31,7 @@ if _HERE not in sys.path:
 from poe_lib import PoeApi, load_config, build_pob_xml, PobAnalyzer
 from stash_cache import StashCache, select_scan_tabs
 from rare_scorer import score_item
+from poe_pricer import _best_ninja_price, _item_traits
 
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
@@ -41,8 +41,6 @@ app    = Server("poe-char")
 _api   = None
 _league = None
 _last_sessid = None
-
-PRICE_DB = Path.home() / ".cache" / "poe-trade-mcp" / "price_history.db"
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -59,22 +57,51 @@ def _init():
     _league = os.environ.get("POE_LEAGUE") or config.get("league", "Standard")
 
 
-def _unique_price(name: str) -> float:
-    try:
-        con = sqlite3.connect(str(PRICE_DB))
-        row = con.execute(
-            "SELECT chaos_value FROM price_history WHERE name = ? ORDER BY fetched_at DESC LIMIT 1",
-            (name,)
-        ).fetchone()
-        if not row:
-            row = con.execute(
-                "SELECT chaos_value FROM price_history WHERE name LIKE ? ORDER BY fetched_at DESC LIMIT 1",
-                (f"%{name.split('(')[0].strip()}%",)
-            ).fetchone()
-        con.close()
-        return row[0] if row else 0.0
-    except Exception:
-        return 0.0
+def _ninja_unique_price(item: dict, league: str) -> dict | None:
+    """poe.ninja price for a unique, matched to its links (same path as price_items)."""
+    name = item.get("name", "").strip('"').strip() or item.get("typeLine", "")
+    return _best_ninja_price(name, league, _item_traits(item))
+
+
+def scan_hits(items: list[dict], min_price: float, price_unique) -> dict:
+    """Sort scanned stash items into rares worth a trade lookup and priced uniques.
+
+    Rares have no chaos price (the scorer is triage), so they are kept when
+    should_trade_check is set, highest score first; min_price does not apply.
+    Uniques are priced by `price_unique(item)` (poe.ninja); those at or above
+    min_price are kept, dearest first. Uniques poe.ninja doesn't list are named
+    in unpriced_uniques rather than dropped silently.
+    """
+    rare_hits, unique_hits, unpriced = [], [], []
+    for item in items:
+        rarity = item.get("rarity", "").lower()
+        if rarity == "rare":
+            r = score_item(item)
+            if r and r.should_trade_check:
+                rare_hits.append({
+                    "name":           r.name,
+                    "slot":           r.category,
+                    "score":          r.total_score,
+                    "required_level": r.required_level,
+                    "breakdown":      r.breakdown,
+                })
+        elif rarity == "unique":
+            uname = item.get("name", "").strip('"')
+            ninja = price_unique(item)
+            if not ninja:
+                unpriced.append(uname or item.get("typeLine", ""))
+                continue
+            if ninja["chaos_value"] >= min_price:
+                hit = {"name": uname, "base": item.get("typeLine", ""),
+                       "price": ninja["chaos_value"]}
+                if ninja.get("divine_value"):
+                    hit["price_divine"] = ninja["divine_value"]
+                if ninja.get("links"):
+                    hit["links"] = ninja["links"]
+                unique_hits.append(hit)
+    rare_hits.sort(key=lambda x: x["score"], reverse=True)
+    unique_hits.sort(key=lambda x: x["price"], reverse=True)
+    return {"rare_hits": rare_hits, "unique_hits": unique_hits, "unpriced_uniques": unpriced}
 
 
 def _slot_name(inv_id: str) -> str:
@@ -173,15 +200,17 @@ TOOLS = [
         name="scan_stash_tabs",
         description=(
             "Price stash tabs: the ones named in tab_names, or by default every tab whose name starts with '_'. "
-            "Rares are scored via rare_scorer; uniques are priced via price_history.db. "
-            "Returns items above min_price chaos (default 5)."
+            "Rares are scored via rare_scorer and returned when should_trade_check is set (worth a trade "
+            "lookup), highest score first; the score is triage, not a price. Uniques are priced live on "
+            "poe.ninja (matched to their links) and returned at or above min_price chaos (default 5); "
+            "uniques poe.ninja doesn't list are named in unpriced_uniques."
         ),
         inputSchema={
             "type": "object",
             "properties": {
                 "min_price": {
                     "type": "integer",
-                    "description": "Minimum chaos value to include (default 5).",
+                    "description": "Minimum chaos value for uniques to include (default 5). Rares have no price and are not filtered by it.",
                 },
                 "force": {
                     "type": "boolean",
@@ -433,7 +462,8 @@ async def call_tool(name: str, arguments: dict):
         elif name == "scan_stash_tabs":
             min_price = arguments.get("min_price", 5)
             force     = arguments.get("force", True)
-            cache     = StashCache(_api, arguments.get("league") or _league)
+            league    = arguments.get("league") or _league
+            cache     = StashCache(_api, league)
 
             all_tabs            = cache.get_tab_list()
             scan_tabs, missing  = select_scan_tabs(all_tabs, arguments.get("tab_names"))
@@ -447,33 +477,8 @@ async def call_tool(name: str, arguments: dict):
                 except Exception as e:
                     errors.append(f"{tab['n']}: {e}")
 
-            rare_hits, unique_hits = [], []
-            for item in all_items:
-                rarity = item.get("rarity", "").lower()
-                if rarity == "rare":
-                    r = score_item(item)
-                    if r and r.price_estimate >= min_price:
-                        rare_hits.append({
-                            "name":     r.name,
-                            "slot":     r.category,
-                            "price":    r.price_estimate,
-                            "score":    r.total_score,
-                            "breakdown": r.breakdown,
-                        })
-                elif rarity == "unique":
-                    uname    = item.get("name", "").strip('"')
-                    typeline = item.get("typeLine", "")
-                    lookup   = f"{uname} ({typeline})" if typeline else uname
-                    price    = _unique_price(lookup)
-                    if price >= min_price:
-                        unique_hits.append({
-                            "name":  uname,
-                            "base":  typeline,
-                            "price": price,
-                        })
-
-            rare_hits.sort(key=lambda x: x["price"], reverse=True)
-            unique_hits.sort(key=lambda x: x["price"], reverse=True)
+            hits = scan_hits(all_items, min_price,
+                             lambda item: _ninja_unique_price(item, league))
 
             total_rares   = sum(1 for i in all_items if i.get("rarity","").lower()=="rare")
             total_uniques = sum(1 for i in all_items if i.get("rarity","").lower()=="unique")
@@ -483,8 +488,7 @@ async def call_tool(name: str, arguments: dict):
                 "total_rares":   total_rares,
                 "total_uniques": total_uniques,
                 "min_price":     min_price,
-                "rare_hits":     rare_hits,
-                "unique_hits":   unique_hits,
+                **hits,
                 "errors":        errors,
             }
             return [TextContent(type="text", text=json.dumps(out, indent=2))]

@@ -68,7 +68,7 @@ python poe_all.py sse      # HTTPS SSE on port 8490
 |------|-------------|
 | **`get_character`** | Fetch equipped items and passive tree for a character. |
 | **`get_character_pob`** | Fetch character data and return a complete Path of Building XML. |
-| **`scan_stash_tabs`** | Price all stash tabs whose name starts with `_`. Rares scored via algorithm, uniques via poe.ninja DB. |
+| **`scan_stash_tabs`** | Scan all stash tabs whose name starts with `_` (or the ones in `tab_names`). Rares worth a trade lookup are flagged by score; uniques are priced live on poe.ninja. |
 | **`kf_check`** | Kinetic Fusillade breakpoint analysis via headless PoB. |
 
 #### get_character
@@ -92,10 +92,10 @@ python poe_all.py sse      # HTTPS SSE on port 8490
 
 | Argument | Type | Default | Description |
 |----------|------|---------|-------------|
-| `min_price` | integer | 5 | Minimum chaos value to include |
+| `min_price` | integer | 5 | Minimum chaos value for uniques to include (rares have no price and are not filtered by it) |
 | `force` | boolean | true | Bypass stash cache and fetch fresh from API |
 
-**Returns:** JSON with `scanned_tabs`, `total_rares`, `total_uniques`, `rare_hits` (with name, slot, price, score, breakdown), `unique_hits` (with name, base, price), and `errors`.
+**Returns:** JSON with `scanned_tabs`, `total_rares`, `total_uniques`, `rare_hits` (rares with `should_trade_check` set, highest score first: name, slot, score, required_level, breakdown), `unique_hits` (live poe.ninja price, matched to links: name, base, price, plus price_divine and links when poe.ninja gives them), `unpriced_uniques` (names poe.ninja doesn't list), and `errors`.
 
 #### kf_check
 
