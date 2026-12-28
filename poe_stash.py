@@ -18,7 +18,7 @@ if _HERE not in sys.path:
 from poe_lib import PoeApi, load_config
 from stash_cache import StashCache
 from rare_scorer import score_item, score_item_text, classify_item, mod_texts
-from scan_purpose import keep, parse_purpose, PURPOSE_SCHEMA, CHARACTER_LEVEL_SCHEMA
+from scan_purpose import keep, parse_purpose, rare_worth, PURPOSE_SCHEMA, CHARACTER_LEVEL_SCHEMA
 
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
@@ -315,8 +315,7 @@ def tab_rares(items: list[dict], min_score: float = 0, include_minion_mods: bool
         if purpose is None:
             wanted = result.total_score >= min_score
         else:
-            worth = (result.total_score >= min_score) if min_score else result.should_trade_check
-            wanted = keep(purpose, worth_selling=worth, slot=result.category,
+            wanted = keep(purpose, worth_selling=rare_worth(result, min_score), slot=result.category,
                           required_level=result.required_level,
                           character_level=character_level)
         if wanted:
