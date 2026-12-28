@@ -31,7 +31,7 @@ if _HERE not in sys.path:
 
 from poe_lib import PoeApi, load_config, build_pob_xml, PobAnalyzer
 from rate_limit import RateLimitError
-from stash_cache import StashCache, select_scan_tabs
+from stash_cache import StashCache, contents_withheld, select_scan_tabs
 from rare_scorer import score_item, classify_item, _required_level
 from scan_purpose import keep, parse_purpose, rare_worth, PURPOSE_SCHEMA, CHARACTER_LEVEL_SCHEMA
 from poe_pricer import _best_ninja_price, _item_traits
@@ -321,7 +321,9 @@ TOOLS = [
             "min_price chaos (default 5); what poe.ninja can't price is named in the unpriced_* lists. "
             "Optional purpose (prices, build, vendor) filters the result with the same rule as price_tab. "
             "If GGG's rate limit stops the scan early, the tabs still to do are named in not_scanned; "
-            "wait the time given in errors, then pass them as tab_names."
+            "wait the time given in errors, then pass them as tab_names. "
+            "Map and Unique Collection tabs that came back with no items are named in not_readable: GGG's "
+            "stash data leaves their contents out, so don't report them as empty."
         ),
         inputSchema={
             "type": "object",
@@ -602,9 +604,13 @@ async def call_tool(name: str, arguments: dict):
             all_items = []
             errors    = [f"{n}: no tab with this name" for n in missing]
             not_scanned = []
+            not_readable = []
             for pos, tab in enumerate(scan_tabs):
                 try:
-                    all_items.extend(cache.get_tab(tab["i"], force=force))
+                    tab_items = cache.get_tab(tab["i"], force=force)
+                    all_items.extend(tab_items)
+                    if contents_withheld(tab, tab_items):
+                        not_readable.append(tab["n"])
                 except RateLimitError as e:
                     # Stop here: asking for the remaining tabs would only add to the limit.
                     errors.append(str(e))
@@ -626,6 +632,7 @@ async def call_tool(name: str, arguments: dict):
             out = {
                 "scanned_tabs":  scanned_names,
                 **({"not_scanned": not_scanned} if not_scanned else {}),
+                **({"not_readable": not_readable} if not_readable else {}),
                 "total_rares":   total_rares,
                 "total_uniques": total_uniques,
                 "total_gems":    total_gems,

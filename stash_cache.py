@@ -108,6 +108,16 @@ def _normalize_tab_items(data: dict) -> list[dict]:
     return items
 
 
+# Tab types whose contents GGG's stash data leaves out: they come back with no
+# items however full they are.
+_CONTENTS_WITHHELD = {"MapStash", "UniqueStash"}
+
+
+def contents_withheld(tab: dict, items: list[dict]) -> bool:
+    """Whether an empty result for this tab says nothing about what is in it."""
+    return not items and tab.get("type") in _CONTENTS_WITHHELD
+
+
 def select_scan_tabs(tabs: list[dict], tab_names: list[str] | None = None) -> tuple[list[dict], list[str]]:
     """Pick the tabs a stash scan should read.
 
