@@ -2,7 +2,8 @@
 
 Tools:
   get_character     — fetch equipped items + passives from the PoE API
-  scan_stash_tabs   — scan _-prefix stash tabs: flag rares for trade, price uniques
+  scan_stash_tabs   — scan _-prefix stash tabs: flag rares for trade, price uniques,
+                      gems and currency
   kf_check          — KF breakpoint analysis via headless PoB
 
 Version: 1.0
@@ -30,9 +31,9 @@ if _HERE not in sys.path:
 
 from poe_lib import PoeApi, load_config, build_pob_xml, PobAnalyzer
 from rate_limit import RateLimitError
-from stash_cache import StashCache, select_scan_tabs
+from stash_cache import StashCache, contents_withheld, select_scan_tabs
 from rare_scorer import score_item, classify_item, _required_level
-from scan_purpose import keep, parse_purpose, PURPOSE_SCHEMA, CHARACTER_LEVEL_SCHEMA
+from scan_purpose import keep, parse_purpose, rare_worth, PURPOSE_SCHEMA, CHARACTER_LEVEL_SCHEMA
 from poe_pricer import _best_ninja_price, _item_traits
 
 from mcp.server import Server
@@ -59,25 +60,102 @@ def _init():
     _league = os.environ.get("POE_LEAGUE") or config.get("league", "Standard")
 
 
-def _ninja_unique_price(item: dict, league: str) -> dict | None:
-    """poe.ninja price for a unique, matched to its links (same path as price_items)."""
+FRAME_GEM      = 4
+FRAME_CURRENCY = 5  # also essences, fossils, oils and other stackables
+
+
+def _ninja_price(item: dict, league: str) -> dict | None:
+    """poe.ninja price for a unique, gem or currency item (same path as price_items).
+
+    Uniques are matched to their links, gems to their level, quality and corruption.
+    """
     name = item.get("name", "").strip('"').strip() or item.get("typeLine", "")
     return _best_ninja_price(name, league, _item_traits(item))
 
 
-def scan_hits(items: list[dict], min_price: float, price_unique,
-              purpose: str | None = None, character_level: int | None = None) -> dict:
-    """Sort scanned stash items into rares worth a trade lookup and priced uniques.
+def _gem_hits(gems: list[dict], min_price: float, price, purpose: str | None) -> tuple[list, list]:
+    """Priced gems to list, dearest first, and labels of the gems that couldn't be priced."""
+    hits, unpriced = [], []
+    for gem in gems:
+        name   = gem.get("typeLine", "").strip()
+        traits = _item_traits(gem)
+        level, quality = traits["level"] or 1, traits["quality"] or 0
+        ninja  = price(gem)
+        worth  = None
+        if ninja:
+            # When poe.ninja lists no gem this low (or none corrupted), the price
+            # is that of a better gem, so it only tells us what this one is worth
+            # at most.
+            too_good = ((ninja.get("gem_level") or 0) > level
+                        or (ninja.get("gem_quality") or 0) > quality
+                        or (traits["corrupted"] and not ninja.get("corrupted")))
+            if ninja["chaos_value"] < min_price:
+                worth = False
+            elif not too_good:
+                worth = True
+        if worth is None:
+            unpriced.append(f"{name} {level}/{quality}{'c' if traits['corrupted'] else ''}")
+        wanted = worth is True if purpose is None else keep(
+            purpose, worth_selling=worth, slot="Unknown", required_level=_required_level(gem))
+        if purpose == "vendor" and wanted:
+            # Priced from a lower level or quality, ours could be worth more: don't
+            # suggest vendoring it.
+            wanted = (level <= (ninja.get("gem_level") or 0)
+                      and quality <= (ninja.get("gem_quality") or 0))
+        if wanted:
+            hit = {"name": name, "level": level, "quality": quality,
+                   "corrupted": traits["corrupted"], "price": ninja["chaos_value"]}
+            if ninja.get("divine_value"):
+                hit["price_divine"] = ninja["divine_value"]
+            if ninja.get("variant"):
+                hit["priced_as"] = ninja["variant"]
+            hits.append(hit)
+    hits.sort(key=lambda x: x["price"], reverse=True)
+    return hits, unpriced
+
+
+def _currency_hits(currency: list[dict], min_price: float, price) -> tuple[list, list]:
+    """Currency worth at least min_price in total, dearest first, and names with no price.
+
+    Stacks of the same currency are added together, across all the scanned tabs.
+    """
+    counts: dict[str, int] = {}
+    first: dict[str, dict] = {}
+    for item in currency:
+        name = item.get("typeLine", "").strip()
+        counts[name] = counts.get(name, 0) + (item.get("stackSize") or 1)
+        first.setdefault(name, item)
+    hits, unpriced = [], []
+    for name, count in counts.items():
+        ninja = price(first[name])
+        if not ninja:
+            unpriced.append(name)
+            continue
+        total = round(ninja["chaos_value"] * count, 2)
+        if total >= min_price:
+            hits.append({"name": name, "count": count,
+                         "price_each": ninja["chaos_value"], "price": total})
+    hits.sort(key=lambda x: x["price"], reverse=True)
+    return hits, unpriced
+
+
+def scan_hits(items: list[dict], min_price: float, price,
+              purpose: str | None = None, character_level: int | None = None,
+              min_score: float = 0) -> dict:
+    """Sort scanned stash items into rares worth a trade lookup and priced items.
 
     Rares have no chaos price (the scorer is triage), so they are kept when
-    should_trade_check is set, highest score first; min_price does not apply.
-    Uniques are priced by `price_unique(item)` (poe.ninja); those at or above
-    min_price are kept, dearest first. Uniques poe.ninja doesn't list are named
-    in unpriced_uniques rather than dropped silently.
+    should_trade_check is set, or when they score at least min_score if that is
+    given, highest score first; min_price does not apply.
+    Uniques, gems and currency are priced by `price(item)` (poe.ninja); those at
+    or above min_price are kept, dearest first. Currency counts as one total per
+    name. What poe.ninja can't price is named in the unpriced_* lists rather than
+    dropped silently.
 
     `purpose` (see scan_purpose.py) swaps that rule for the shared filter:
     prices keeps the same items as no purpose, vendor keeps the rest, build keeps
-    wearable rares and uniques needing at most `character_level`.
+    wearable rares and uniques needing at most `character_level`. Gems and
+    currency aren't gear, so build leaves them out, and vendor never lists currency.
     """
     rare_hits, unique_hits, unpriced = [], [], []
     for item in items:
@@ -86,8 +164,9 @@ def scan_hits(items: list[dict], min_price: float, price_unique,
             r = score_item(item)
             if not r:
                 continue
-            wanted = r.should_trade_check if purpose is None else keep(
-                purpose, worth_selling=r.should_trade_check, slot=r.category,
+            worth  = rare_worth(r, min_score)
+            wanted = worth is True if purpose is None else keep(
+                purpose, worth_selling=worth, slot=r.category,
                 required_level=r.required_level, character_level=character_level)
             if wanted:
                 rare_hits.append({
@@ -100,7 +179,7 @@ def scan_hits(items: list[dict], min_price: float, price_unique,
         elif rarity == "unique":
             uname = item.get("name", "").strip('"')
             base  = item.get("typeLine", "")
-            ninja = price_unique(item)
+            ninja = price(item)
             if not ninja:
                 unpriced.append(uname or base)
             worth = None if not ninja else ninja["chaos_value"] >= min_price
@@ -125,7 +204,18 @@ def scan_hits(items: list[dict], min_price: float, price_unique,
             unique_hits.append(hit)
     rare_hits.sort(key=lambda x: x["score"], reverse=True)
     unique_hits.sort(key=lambda x: x.get("price") or 0, reverse=True)
-    return {"rare_hits": rare_hits, "unique_hits": unique_hits, "unpriced_uniques": unpriced}
+
+    gem_hits, unpriced_gems, currency_hits, unpriced_currency = [], [], [], []
+    if purpose != "build":
+        gem_hits, unpriced_gems = _gem_hits(
+            [i for i in items if i.get("frameType") == FRAME_GEM], min_price, price, purpose)
+    if purpose not in ("build", "vendor"):
+        currency_hits, unpriced_currency = _currency_hits(
+            [i for i in items if i.get("frameType") == FRAME_CURRENCY], min_price, price)
+    return {"rare_hits": rare_hits, "unique_hits": unique_hits,
+            "gem_hits": gem_hits, "currency_hits": currency_hits,
+            "unpriced_uniques": unpriced, "unpriced_gems": unpriced_gems,
+            "unpriced_currency": unpriced_currency}
 
 
 def _slot_name(inv_id: str) -> str:
@@ -225,19 +315,29 @@ TOOLS = [
         description=(
             "Price stash tabs: the ones named in tab_names, or by default every tab whose name starts with '_'. "
             "Rares are scored via rare_scorer and returned when should_trade_check is set (worth a trade "
-            "lookup), highest score first; the score is triage, not a price. Uniques are priced live on "
-            "poe.ninja (matched to their links) and returned at or above min_price chaos (default 5); "
-            "uniques poe.ninja doesn't list are named in unpriced_uniques. "
+            "lookup; min_score sets your own bar), highest score first; the score is triage, not a price. "
+            "Uniques, gems and currency are priced live on poe.ninja (uniques matched to their links, gems "
+            "to level, quality and corruption, currency added up per name) and returned at or above "
+            "min_price chaos (default 5); what poe.ninja can't price is named in the unpriced_* lists. "
             "Optional purpose (prices, build, vendor) filters the result with the same rule as price_tab. "
             "If GGG's rate limit stops the scan early, the tabs still to do are named in not_scanned; "
-            "wait the time given in errors, then pass them as tab_names."
+            "wait the time given in errors, then pass them as tab_names. "
+            "Map and Unique Collection tabs that came back with no items are named in not_readable: GGG's "
+            "stash data leaves their contents out, so don't report them as empty."
         ),
         inputSchema={
             "type": "object",
             "properties": {
                 "min_price": {
                     "type": "integer",
-                    "description": "Minimum chaos value for uniques to include (default 5). Rares have no price and are not filtered by it.",
+                    "description": "Minimum chaos value for uniques, gems and currency (total per currency) to include (default 5). Rares have no price and are not filtered by it.",
+                },
+                "min_score": {
+                    "type": "number",
+                    "description": (
+                        "Score a rare needs to be returned; with purpose vendor, rares below it are returned instead. "
+                        "Default 0: use should_trade_check as the bar. Ignored with purpose build."
+                    ),
                 },
                 "force": {
                     "type": "boolean",
@@ -490,6 +590,7 @@ async def call_tool(name: str, arguments: dict):
         # ── scan_stash_tabs ──────────────────────────────────────────────────
         elif name == "scan_stash_tabs":
             min_price = arguments.get("min_price", 5)
+            min_score = arguments.get("min_score", 0)
             purpose   = parse_purpose(arguments.get("purpose"))
             character_level = arguments.get("character_level")
             force     = arguments.get("force", True)
@@ -503,9 +604,13 @@ async def call_tool(name: str, arguments: dict):
             all_items = []
             errors    = [f"{n}: no tab with this name" for n in missing]
             not_scanned = []
+            not_readable = []
             for pos, tab in enumerate(scan_tabs):
                 try:
-                    all_items.extend(cache.get_tab(tab["i"], force=force))
+                    tab_items = cache.get_tab(tab["i"], force=force)
+                    all_items.extend(tab_items)
+                    if contents_withheld(tab, tab_items):
+                        not_readable.append(tab["n"])
                 except RateLimitError as e:
                     # Stop here: asking for the remaining tabs would only add to the limit.
                     errors.append(str(e))
@@ -516,18 +621,24 @@ async def call_tool(name: str, arguments: dict):
                     errors.append(f"{tab['n']}: {e}")
 
             hits = scan_hits(all_items, min_price,
-                             lambda item: _ninja_unique_price(item, league),
-                             purpose, character_level)
+                             lambda item: _ninja_price(item, league),
+                             purpose, character_level, min_score)
 
             total_rares   = sum(1 for i in all_items if i.get("rarity","").lower()=="rare")
             total_uniques = sum(1 for i in all_items if i.get("rarity","").lower()=="unique")
+            total_gems    = sum(1 for i in all_items if i.get("frameType") == FRAME_GEM)
+            total_currency = sum(1 for i in all_items if i.get("frameType") == FRAME_CURRENCY)
 
             out = {
                 "scanned_tabs":  scanned_names,
                 **({"not_scanned": not_scanned} if not_scanned else {}),
+                **({"not_readable": not_readable} if not_readable else {}),
                 "total_rares":   total_rares,
                 "total_uniques": total_uniques,
+                "total_gems":    total_gems,
+                "total_currency": total_currency,
                 "min_price":     min_price,
+                **({"min_score": min_score} if min_score else {}),
                 **({"purpose": purpose} if purpose else {}),
                 **({"character_level": character_level} if purpose == "build" and character_level is not None else {}),
                 **hits,

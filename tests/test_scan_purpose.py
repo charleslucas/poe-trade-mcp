@@ -109,6 +109,27 @@ class ScanStashTabs(unittest.TestCase):
         self.assertNotIn("price", out["unique_hits"][2])
 
 
+    def test_min_score_is_the_bar(self):
+        bar = 10 ** 6  # nothing scores this high
+        self.assertEqual(scan_hits(ITEMS, 5, fake_price, min_score=bar)["rare_hits"], [])
+        self.assertEqual(len(scan_hits(ITEMS, 5, fake_price, min_score=0.01)["rare_hits"]), 3)
+        self.assertEqual(len(scan_hits(ITEMS, 5, fake_price, "vendor", min_score=bar)["rare_hits"]), 3)
+
+
+class RareJewels(unittest.TestCase):
+    ITEMS = [rare("Weak", WEAK, base="Cobalt Jewel"), rare("Weak", WEAK, base="Murderous Eye Jewel"),
+             rare("Good", STRONG, base="Crimson Jewel")]
+
+    def test_never_in_vendor(self):
+        for bar in (0, 10 ** 6):
+            self.assertEqual(scan_hits(self.ITEMS, 5, fake_price, "vendor", min_score=bar)["rare_hits"], [])
+            self.assertEqual(tab_rares(self.ITEMS, bar, purpose="vendor")["items"], [])
+
+    def test_still_listed_when_over_the_bar(self):
+        self.assertEqual(names(scan_hits(self.ITEMS, 5, fake_price, "prices")["rare_hits"]),
+                         ["Good Crimson Jewel"])
+
+
 class PriceTab(unittest.TestCase):
     def test_no_purpose_unchanged(self):
         out = tab_rares(ITEMS)
@@ -131,9 +152,11 @@ class PriceTab(unittest.TestCase):
 
     def test_same_rares_as_scan_stash_tabs(self):
         for purpose in ("prices", "build", "vendor"):
-            self.assertEqual(names(tab_rares(ITEMS, purpose=purpose, character_level=50)["items"]),
-                             names(scan_hits(ITEMS, 5, fake_price, purpose, 50)["rare_hits"]),
-                             purpose)
+            for bar in (0, 0.01, 10 ** 6):
+                self.assertEqual(
+                    names(tab_rares(ITEMS, bar, purpose=purpose, character_level=50)["items"]),
+                    names(scan_hits(ITEMS, 5, fake_price, purpose, 50, bar)["rare_hits"]),
+                    (purpose, bar))
 
 
 if __name__ == "__main__":

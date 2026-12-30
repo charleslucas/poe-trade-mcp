@@ -8,7 +8,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from stash_cache import select_scan_tabs  # noqa: E402
+from stash_cache import contents_withheld, select_scan_tabs  # noqa: E402
 
 TABS = [
     {"i": 0, "n": "_dump"},
@@ -49,6 +49,15 @@ class SelectScanTabs(unittest.TestCase):
         chosen, missing = select_scan_tabs(tabs, ["Temp"])
         self.assertEqual([t["i"] for t in chosen], [1, 4])
         self.assertEqual(missing, [])
+
+
+class ContentsWithheld(unittest.TestCase):
+    def test_only_empty_map_and_unique_tabs(self):
+        item = {"typeLine": "Thing"}
+        for tab_type, items, withheld in [("UniqueStash", [], True), ("MapStash", [], True),
+                                          ("UniqueStash", [item], False), ("PremiumStash", [], False),
+                                          ("FragmentStash", [], False)]:
+            self.assertEqual(contents_withheld({"n": "Tab", "type": tab_type}, items), withheld, tab_type)
 
 
 if __name__ == "__main__":

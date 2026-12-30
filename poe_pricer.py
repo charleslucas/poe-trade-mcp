@@ -43,6 +43,7 @@ if _contact := os.environ.get("POE_CONTACT_EMAIL", "").strip():
     _NINJA_UA += f" (contact: {_contact})"
 _NINJA_HEADERS     = {"User-Agent": _NINJA_UA}
 _NINJA_TTL         = 900  # 15 minutes
+_NINJA_RETRY       = 60   # after a failed request, wait this long before asking again
 
 # Exchange endpoint types (bulk tradeable)
 _EXCHANGE_TYPES = [
@@ -80,6 +81,9 @@ def _fetch(url: str, league: str, type_name: str) -> tuple[list, list]:
         _cache[key] = (time.time(), lines, items)
         return lines, items
     except Exception:
+        # Remember the failure briefly: a stash scan looks up many names in a row,
+        # and each one would otherwise repeat every failed request.
+        _cache[key] = (time.time() - _NINJA_TTL + _NINJA_RETRY, [], [])
         return [], []
 
 
