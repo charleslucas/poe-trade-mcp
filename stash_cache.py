@@ -20,6 +20,8 @@ import time
 from pathlib import Path
 from typing import Iterable
 
+from rate_limit import RateLimitError
+
 _CACHE_ROOT = Path.home() / ".cache" / "poe-trade-mcp"
 _DEFAULT_TTL = 300  # seconds
 
@@ -172,6 +174,8 @@ class StashCache:
                 if t["i"] == tab_index:
                     stash_id = t.get("id", "")
                     break
+        except RateLimitError:
+            raise
         except Exception:
             pass
 
@@ -191,11 +195,16 @@ class StashCache:
         raise KeyError(f"Tab '{tab_name}' not found. Available: {available}")
 
     def get_tabs(self, indices: Iterable[int], force: bool = False) -> list[dict]:
-        """Return combined items from multiple tab indices, skipping failures."""
+        """Return combined items from multiple tab indices, skipping failures.
+
+        A rate limit is not skipped: it raises, so the remaining tabs aren't requested.
+        """
         items: list[dict] = []
         for i in indices:
             try:
                 items.extend(self.get_tab(i, force=force))
+            except RateLimitError:
+                raise
             except Exception:
                 pass
         return items

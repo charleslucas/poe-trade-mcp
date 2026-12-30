@@ -99,7 +99,13 @@ python poe_all.py sse      # HTTPS SSE on port 8490
 | `purpose` | string | none | `prices`, `build` or `vendor`; see [Scan purposes](#scan-purposes) |
 | `character_level` | integer | none | With `purpose: build`, only items needing at most this level |
 
-**Returns:** JSON with `scanned_tabs`, `total_rares`, `total_uniques`, `rare_hits` (rares with `should_trade_check` set, highest score first: name, slot, score, required_level, breakdown), `unique_hits` (live poe.ninja price, matched to links: name, base, price, plus price_divine and links when poe.ninja gives them), `unpriced_uniques` (names poe.ninja doesn't list), and `errors`. With a purpose, `purpose` is echoed and `rare_hits` / `unique_hits` hold what that purpose keeps; with `build`, unique hits also carry `slot` and `required_level`, and a unique poe.ninja doesn't list has no `price`.
+**Returns:** JSON with `scanned_tabs`, `not_scanned` (only when GGG's rate limit stopped the scan early; see [Rate limits](#rate-limits)), `total_rares`, `total_uniques`, `rare_hits` (rares with `should_trade_check` set, highest score first: name, slot, score, required_level, breakdown), `unique_hits` (live poe.ninja price, matched to links: name, base, price, plus price_divine and links when poe.ninja gives them), `unpriced_uniques` (names poe.ninja doesn't list), and `errors`. With a purpose, `purpose` is echoed and `rare_hits` / `unique_hits` hold what that purpose keeps; with `build`, unique hits also carry `slot` and `required_level`, and a unique poe.ninja doesn't list has no `price`.
+
+#### Rate limits
+
+Character and stash requests follow the limits GGG sends with every response (`X-Rate-Limit-*`). They run at the usual minimum interval while there is room and wait when a limit is nearly full. After a 429 they wait for `Retry-After` and try once more. If the wait would be over 60 seconds, or the second try is refused too, the tool stops and says how long to wait.
+
+When that happens during a scan, `scan_stash_tabs` returns what it has read so far and names the remaining tabs in `not_scanned`. Pass those as `tab_names` later to finish.
 
 #### Scan purposes
 

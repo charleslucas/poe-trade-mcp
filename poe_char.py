@@ -29,6 +29,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 from poe_lib import PoeApi, load_config, build_pob_xml, PobAnalyzer
+from rate_limit import RateLimitError
 from stash_cache import StashCache, select_scan_tabs
 from rare_scorer import score_item, classify_item, _required_level
 from scan_purpose import keep, parse_purpose, PURPOSE_SCHEMA, CHARACTER_LEVEL_SCHEMA
@@ -227,7 +228,9 @@ TOOLS = [
             "lookup), highest score first; the score is triage, not a price. Uniques are priced live on "
             "poe.ninja (matched to their links) and returned at or above min_price chaos (default 5); "
             "uniques poe.ninja doesn't list are named in unpriced_uniques. "
-            "Optional purpose (prices, build, vendor) filters the result with the same rule as price_tab."
+            "Optional purpose (prices, build, vendor) filters the result with the same rule as price_tab. "
+            "If GGG's rate limit stops the scan early, the tabs still to do are named in not_scanned; "
+            "wait the time given in errors, then pass them as tab_names."
         ),
         inputSchema={
             "type": "object",
@@ -499,9 +502,16 @@ async def call_tool(name: str, arguments: dict):
 
             all_items = []
             errors    = [f"{n}: no tab with this name" for n in missing]
-            for tab in scan_tabs:
+            not_scanned = []
+            for pos, tab in enumerate(scan_tabs):
                 try:
                     all_items.extend(cache.get_tab(tab["i"], force=force))
+                except RateLimitError as e:
+                    # Stop here: asking for the remaining tabs would only add to the limit.
+                    errors.append(str(e))
+                    not_scanned   = scanned_names[pos:]
+                    scanned_names = scanned_names[:pos]
+                    break
                 except Exception as e:
                     errors.append(f"{tab['n']}: {e}")
 
@@ -514,6 +524,7 @@ async def call_tool(name: str, arguments: dict):
 
             out = {
                 "scanned_tabs":  scanned_names,
+                **({"not_scanned": not_scanned} if not_scanned else {}),
                 "total_rares":   total_rares,
                 "total_uniques": total_uniques,
                 "min_price":     min_price,

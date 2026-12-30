@@ -19,10 +19,12 @@ Env vars (set in .mcp.json):
 import json
 import os
 import sys
-import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+
+from rate_limit import RateLimitError, RateLimiter
 
 _BASE_URL   = "https://www.pathofexile.com/character-window"
 _OAUTH_BASE = "https://api.pathofexile.com"
@@ -98,7 +100,7 @@ class PoeApi:
     All other calls (character, passives, trade) continue to use POESESSID.
     """
 
-    _last_request_time: float = 0.0
+    _limiter = RateLimiter(_REQUEST_DELAY)  # shared by every instance
 
     def __init__(self, sessid: str, account: str, character: str = "",
                  contact_email: str = "", client_id: str = ""):
@@ -124,14 +126,34 @@ class PoeApi:
             )
         self.user_agent = _header_safe(self.user_agent)
 
-    def _rate_limit(self):
-        elapsed = time.monotonic() - PoeApi._last_request_time
-        if elapsed < _REQUEST_DELAY:
-            time.sleep(_REQUEST_DELAY - elapsed)
+    def _send(self, req: urllib.request.Request, key: str, label: str) -> dict:
+        """Send a GET at the pace GGG's rate limit headers allow.
+
+        A 429 is retried once, after the wait GGG asks for. A second 429, or a
+        wait longer than rate_limit.MAX_WAIT, raises RateLimitError.
+        """
+        for attempt in range(2):
+            self._limiter.wait(key)
+            try:
+                with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
+                    body = resp.read()
+                self._limiter.sent(key)
+                self._limiter.update(key, resp.headers)
+                return json.loads(body.decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                self._limiter.sent(key)
+                self._limiter.update(key, e.headers, limited=e.code == 429)
+                if e.code != 429:
+                    body = e.read().decode("utf-8", errors="replace")[:300]
+                    raise RuntimeError(f"{label} HTTP {e.code}: {body}") from e
+                if attempt == 1:
+                    raise RateLimitError(self._limiter.retry_after(key)) from e
+            except OSError:  # dropped connection or timeout: still counts for pacing
+                self._limiter.sent(key)
+                raise
 
     def _get(self, endpoint: str, params: dict) -> dict:
         """POESESSID-authenticated GET against the character-window API."""
-        self._rate_limit()
         url = f"{_BASE_URL}/{endpoint}?{urllib.parse.urlencode(params)}"
         req = urllib.request.Request(url, headers={
             **_HEADERS,
@@ -140,30 +162,20 @@ class PoeApi:
             "Referer": "https://www.pathofexile.com/",
             "Origin": "https://www.pathofexile.com",
         })
-        try:
-            with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
-                PoeApi._last_request_time = time.monotonic()
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as e:
-            body = e.read().decode("utf-8", errors="replace")[:300]
-            raise RuntimeError(f"PoE API {endpoint} HTTP {e.code}: {body}") from e
+        return self._send(req, endpoint, f"PoE API {endpoint}")
 
     def _oauth_get(self, path: str, token: str) -> dict:
         """OAuth Bearer-authenticated GET against api.pathofexile.com."""
-        self._rate_limit()
         url = f"{_OAUTH_BASE}{path}"
         req = urllib.request.Request(url, headers={
             **_HEADERS,
             "Authorization": f"Bearer {token}",
             "User-Agent": self.user_agent,
         })
-        try:
-            with urllib.request.urlopen(req, timeout=_TIMEOUT) as resp:
-                PoeApi._last_request_time = time.monotonic()
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as e:
-            body = e.read().decode("utf-8", errors="replace")[:300]
-            raise RuntimeError(f"PoE OAuth API {path} HTTP {e.code}: {body}") from e
+        # /stash/{league} lists tabs, /stash/{league}/{id} reads one; GGG may
+        # limit them separately.
+        key = "oauth stash tab" if path.count("/") > 2 else "oauth stash list"
+        return self._send(req, key, f"PoE OAuth API {path}")
 
     def _oauth_token(self) -> str | None:
         """Return a valid OAuth token if configured, None otherwise."""
